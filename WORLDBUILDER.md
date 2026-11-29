@@ -1,6 +1,6 @@
 # World Builder
 
-The World Builder is an in-browser 3D sandbox for editing a small block world. Open it from the Home page or visit `/world-builder`.
+The World Builder is an in-browser 3D sandbox for editing a huge block world. Open it from the Home page or visit `/world-builder`.
 
 ## Getting started
 
@@ -9,7 +9,7 @@ The World Builder is an in-browser 3D sandbox for editing a small block world. O
 3. Move and look around the world, then break or place blocks.
 4. Use **Leave builder** in the top bar or **Exit to Home** on the start overlay to return Home.
 
-The world is 24 blocks wide, 16 blocks high, and 24 blocks deep. A starter landscape is created the first time a saved world is not available.
+The world is 32,768 blocks wide, 64 blocks high, and 32,768 blocks deep — about 1.07 billion columns. Terrain is generated procedurally from a seed and streamed in 16-block chunks around you, so only nearby chunks are held in memory. A new landscape is generated the first time a saved world is not available.
 
 ## Controls
 
@@ -49,14 +49,16 @@ The builder schematic payload is JSON containing:
 
 ```json
 {
-  "size": [24, 16, 24],
+  "version": 2,
+  "size": [32768, 64, 32768],
+  "seed": 20240517,
   "palette": ["..."],
-  "world": ["..."]
+  "edits": { "0,0": { "1234": 3 } }
 }
 ```
 
-The `world` array contains 9,216 palette indices, ordered by Y layer, then Z row, then X column. The importer checks the dimensions and block indices before applying the world.
+The `edits` object stores only the blocks that differ from the generated terrain, keyed by chunk (`x,z`) and then by the block's index inside that chunk. The importer checks the dimensions before applying the world. Dense payloads from older 24 × 16 × 24 builds are still accepted and placed at the origin.
 
 > The `.bloxdschem` extension follows Bloxd's schematic filename convention. BloxdBuilder currently stores its own JSON world payload inside the file; this does not claim compatibility with every native Bloxd schematic encoding.
 
-World data is saved in browser `localStorage` under `bloxd.world3d`. Export a backup before importing another world.
+World data is saved in browser `localStorage` under `bloxd.world4d`. An older `bloxd.world3d` world is migrated once into the origin corner. Export a backup before importing another world.

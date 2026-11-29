@@ -8,6 +8,10 @@ services:
       - "3000:3000"
     environment:
       - PORT=3000
+    labels:
+      base44.project: BloxdBuilder
+      base44.kind: web
+      base44.port: 3000
     # Plain runtime, source bind-mounted, zero dependencies to install.
     # --watch restarts on source edits; pages are read from disk per request.
     command: ["node", "--watch", "--experimental-strip-types", "index.ts"]

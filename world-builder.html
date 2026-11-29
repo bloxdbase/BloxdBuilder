@@ -99,8 +99,16 @@
   import * as THREE from "./vendor/three.module.min.js";
 
   // ---------- World data ----------
-  const SX = 24, SY = 16, SZ = 24;
-  const WORLD_KEY = "bloxd.world3d";
+  // The world is huge: 32,768 × 64 × 32,768 blocks. Terrain is procedural and
+  // generated in 16³ chunks that stream in around the player, so only the
+  // chunks near you exist in memory and only edited blocks are stored.
+  const CHUNK = 16;
+  const SX = 32768, SY = 64, SZ = 32768;
+  const CX = SX / CHUNK, CZ = SZ / CHUNK;
+  const VIEW_RADIUS = 4;                 // chunks kept around the player
+  const SEA_LEVEL = 18;
+  const WORLD_KEY = "bloxd.world4d";     // seed + edited blocks
+  const LEGACY_WORLD_KEY = "bloxd.world3d";
   const SETTINGS_KEY = "bloxd.settings";
 
   // Textures are 8×8 pixel-art PNGs from the official Bloxd default pack
@@ -123,67 +131,182 @@
     { name: "ice",       label: "Ice",       faces: { all: "ice" }, price: 12, opacity: 0.75 },
   ];
   const byName = (name) => PALETTE.findIndex((b) => b && b.name === name);
+  const GRASS = 1, DIRT = 2, STONE = 3, WOOD = 4, LEAVES = 5, WATER = 6, SAND = 7, GOLD = 8, BEDROCK = 9;
 
-  let world = new Uint8Array(SX * SY * SZ);
-  const idx = (x, y, z) => (y * SZ + z) * SX + x;
-  const get = (x, y, z) => (x < 0 || y < 0 || z < 0 || x >= SX || y >= SY || z >= SZ) ? 0 : world[idx(x, y, z)];
-  const set = (x, y, z, id) => { if (x >= 0 && y >= 0 && z >= 0 && x < SX && y < SY && z < SZ) world[idx(x, y, z)] = id; };
+  let seed = 20240517;
+  let edits = {};                        // chunkKey -> { blockIndex: palette id }
 
-  function starterWorld() {
-    world.fill(0);
-    for (let x = 0; x < SX; x++) {
-      for (let z = 0; z < SZ; z++) {
-        const h = 5 + Math.round(2 * Math.sin(x / 4.5) + 1.5 * Math.cos(z / 3.8) + 1.2 * Math.sin((x + z) / 6));
-        for (let y = 0; y <= Math.min(h, SY - 1); y++) {
+  // Deterministic value noise, so the same seed always rebuilds the same land.
+  function hash2(x, z, s) {
+    let h = Math.imul(x | 0, 374761393) ^ Math.imul(z | 0, 668265263) ^ Math.imul(s | 0, 1442695041);
+    h = Math.imul(h ^ (h >>> 13), 1274126177);
+    h ^= h >>> 16;
+    return (h >>> 0) / 4294967295;
+  }
+  const smooth = (t) => t * t * (3 - 2 * t);
+  function noise2(x, z, s) {
+    const xi = Math.floor(x), zi = Math.floor(z);
+    const xf = smooth(x - xi), zf = smooth(z - zi);
+    const a = hash2(xi, zi, s), b = hash2(xi + 1, zi, s);
+    const c = hash2(xi, zi + 1, s), d = hash2(xi + 1, zi + 1, s);
+    const top = a + (b - a) * xf, bottom = c + (d - c) * xf;
+    return top + (bottom - top) * zf;
+  }
+  function heightAt(x, z) {
+    const continent = noise2(x / 140, z / 140, seed);
+    const hills = noise2(x / 34, z / 34, seed + 101);
+    const detail = noise2(x / 9, z / 9, seed + 211);
+    return Math.max(2, Math.min(SY - 8, Math.round(9 + continent * 24 + hills * 9 + detail * 3)));
+  }
+
+  function generateChunk(cx, cz) {
+    const data = new Uint8Array(CHUNK * SY * CHUNK);
+    const at = (x, y, z) => (y * CHUNK + z) * CHUNK + x;
+    const baseX = cx * CHUNK, baseZ = cz * CHUNK;
+    const heights = new Uint8Array(CHUNK * CHUNK);
+    for (let lx = 0; lx < CHUNK; lx++) {
+      for (let lz = 0; lz < CHUNK; lz++) {
+        const h = heightAt(baseX + lx, baseZ + lz);
+        heights[lz * CHUNK + lx] = h;
+        const beach = h <= SEA_LEVEL + 1;
+        for (let y = 0; y <= h; y++) {
           let id;
-          if (y === 0) id = 9;                 // bedrock
-          else if (y < h - 2) id = 3;          // stone
-          else if (y < h) id = 2;              // dirt
-          else id = 1;                         // grass
-          set(x, y, z, id);
+          if (y === 0) id = BEDROCK;
+          else if (y < h - 3) id = STONE;
+          else if (y < h) id = DIRT;
+          else id = beach ? SAND : GRASS;
+          data[at(lx, y, lz)] = id;
+        }
+        for (let y = h + 1; y <= SEA_LEVEL; y++) data[at(lx, y, lz)] = WATER;
+      }
+    }
+    // Gold flecks deep in the stone.
+    for (let lx = 0; lx < CHUNK; lx++) {
+      for (let lz = 0; lz < CHUNK; lz++) {
+        const h = heights[lz * CHUNK + lx];
+        const x = baseX + lx, z = baseZ + lz;
+        for (let y = 2; y < h - 4; y++) {
+          if (data[at(lx, y, lz)] === STONE && hash2(x * 31 + y, z * 17 - y, seed + 53) > 0.994) {
+            data[at(lx, y, lz)] = GOLD;
+          }
         }
       }
     }
-    // A small pond with sand shores
-    for (let x = 14; x < 20; x++) {
-      for (let z = 14; z < 20; z++) {
-        for (let y = 0; y < SY; y++) {
-          if (get(x, y, z) === 0) continue;
-          const depth = Math.max(x - 13, z - 13, 20 - x, 20 - z);
-          if (depth <= 3) set(x, y, z, y >= 3 ? (y <= 4 ? 6 : 0) : (y >= 2 ? 7 : get(x, y, z)));
-          else set(x, y, z, y >= 4 ? 7 : get(x, y, z));
+    // Trees, clipped into this chunk so groves straddle chunk borders cleanly.
+    const cell = 7;
+    for (let gx = Math.floor((baseX - 2) / cell); gx <= Math.floor((baseX + CHUNK + 2) / cell); gx++) {
+      for (let gz = Math.floor((baseZ - 2) / cell); gz <= Math.floor((baseZ + CHUNK + 2) / cell); gz++) {
+        if (hash2(gx, gz, seed + 23) < 0.55) continue;
+        const tx = gx * cell + 1 + Math.floor(hash2(gx, gz, seed + 7) * (cell - 2));
+        const tz = gz * cell + 1 + Math.floor(hash2(gx, gz, seed + 13) * (cell - 2));
+        const ground = heightAt(tx, tz);
+        if (ground <= SEA_LEVEL + 1) continue;
+        const trunk = 4 + Math.floor(hash2(gx, gz, seed + 31) * 3);
+        const put = (x, y, z, id) => {
+          const lx = x - baseX, lz = z - baseZ;
+          if (lx < 0 || lz < 0 || lx >= CHUNK || lz >= CHUNK || y < 0 || y >= SY) return;
+          data[at(lx, y, lz)] = id;
+        };
+        for (let y = ground + 1; y <= ground + trunk; y++) put(tx, y, tz, WOOD);
+        for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) for (let dy = 0; dy <= 3; dy++) {
+          if (Math.abs(dx) + Math.abs(dz) + Math.abs(dy - 2) > 3) continue;
+          if (dx === 0 && dz === 0 && dy < trunk - 1) continue;
+          put(tx + dx, ground + trunk - 1 + dy, tz + dz, LEAVES);
         }
       }
     }
-    // A tree
-    const tx = 6, tz = 6;
-    const ground = (() => { for (let y = SY - 1; y >= 0; y--) if (get(tx, y, tz) && get(tx, y, tz) !== 6) return y; return 4; })();
-    for (let y = ground + 1; y <= ground + 4; y++) set(tx, y, tz, 4);
-    for (let dx = -2; dx <= 2; dx++) for (let dz = -2; dz <= 2; dz++) for (let dy = 3; dy <= 5; dy++) {
-      if (Math.abs(dx) + Math.abs(dz) + Math.abs(dy - 4) <= 3 && get(tx + dx, ground + dy, tz + dz) === 0) set(tx + dx, ground + dy, tz + dz, 5);
-    }
-    // A little gold vein
-    set(10, 3, 10, 8); set(11, 3, 10, 8);
+    return data;
   }
 
-  function save() {
-    localStorage.setItem(WORLD_KEY, JSON.stringify({
-      size: [SX, SY, SZ],
-      palette: PALETTE.map((b) => b ? b.name : null),
-      world: Array.from(world),
-    }));
+  const chunks = new Map();              // only chunks near the player live here
+  const chunkKey = (cx, cz) => `${cx},${cz}`;
+  const chunkOf = (v) => Math.floor(v / CHUNK);
+  const localOf = (v) => v - Math.floor(v / CHUNK) * CHUNK;
+
+  function ensureChunk(cx, cz) {
+    const key = chunkKey(cx, cz);
+    let ch = chunks.get(key);
+    if (ch) return ch;
+    const data = generateChunk(cx, cz);
+    const saved = edits[key];
+    if (saved) for (const i in saved) data[+i] = saved[i];
+    ch = { cx, cz, data, meshes: [], dirty: true };
+    chunks.set(key, ch);
+    return ch;
   }
 
-  function load() {
+  function getBlock(x, y, z) {
+    if (x < 0 || y < 0 || z < 0 || x >= SX || y >= SY || z >= SZ) return 0;
+    return ensureChunk(chunkOf(x), chunkOf(z)).data[(y * CHUNK + localOf(z)) * CHUNK + localOf(x)];
+  }
+
+  function recordEdit(x, y, z, id) {
+    const li = (y * CHUNK + localOf(z)) * CHUNK + localOf(x);
+    (edits[chunkKey(chunkOf(x), chunkOf(z))] ??= {})[li] = id;
+  }
+
+  function markDirty(cx, cz) {
+    const ch = chunks.get(chunkKey(cx, cz));
+    if (ch) ch.dirty = true;
+  }
+
+  function setBlock(x, y, z, id) {
+    if (x < 0 || y < 0 || z < 0 || x >= SX || y >= SY || z >= SZ) return false;
+    const cx = chunkOf(x), cz = chunkOf(z);
+    ensureChunk(cx, cz).data[(y * CHUNK + localOf(z)) * CHUNK + localOf(x)] = id;
+    recordEdit(x, y, z, id);
+    markDirty(cx, cz);
+    if (localOf(x) === 0) markDirty(cx - 1, cz);
+    if (localOf(x) === CHUNK - 1) markDirty(cx + 1, cz);
+    if (localOf(z) === 0) markDirty(cx, cz - 1);
+    if (localOf(z) === CHUNK - 1) markDirty(cx, cz + 1);
+    scheduleSave();
+    return true;
+  }
+
+  let saveTimer = 0;
+  function scheduleSave() {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(saveWorld, 400);
+  }
+  function saveWorld() {
     try {
-      const saved = JSON.parse(localStorage.getItem(WORLD_KEY));
-      if (saved && saved.size?.join() === `${SX},${SY},${SZ}` && Array.isArray(saved.world) && saved.world.length === SX * SY * SZ) {
-        world = Uint8Array.from(saved.world);
+      localStorage.setItem(WORLD_KEY, JSON.stringify({ version: 2, size: [SX, SY, SZ], seed, edits }));
+    } catch (error) {
+      console.warn("World could not be saved:", error);
+    }
+  }
+
+  // Old builds saved a dense 24 × 16 × 24 array. Keep those builds by dropping
+  // them into the corner at the origin of the new streamed world.
+  function importLegacyWorld(data) {
+    const [w, h, d] = data?.size ?? [];
+    if (!Array.isArray(data?.world) || !w || !h || !d || data.world.length !== w * h * d) return false;
+    if (w > SX || h > SY || d > SZ) return false;
+    for (const id of data.world) {
+      if (!Number.isInteger(id) || id < 0 || id >= PALETTE.length) return false;
+    }
+    for (let y = 0; y < h; y++) for (let z = 0; z < d; z++) for (let x = 0; x < w; x++) {
+      const id = data.world[(y * d + z) * w + x];
+      if (id) recordEdit(x, y, z, id);
+    }
+    return true;
+  }
+
+  function loadWorld() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(WORLD_KEY) || "null");
+      if (saved?.version === 2 && saved.size?.join() === `${SX},${SY},${SZ}` && saved.edits && typeof saved.edits === "object") {
+        seed = Number(saved.seed) || seed;
+        edits = saved.edits;
         return;
       }
     } catch {}
-    starterWorld();
-    save();
+    try {
+      const legacy = JSON.parse(localStorage.getItem(LEGACY_WORLD_KEY) || "null");
+      if (legacy && importLegacyWorld(legacy)) localStorage.removeItem(LEGACY_WORLD_KEY);
+    } catch {}
+    saveWorld();
   }
 
   // ---------- Economy: coins, unlocks, hotbar ----------
@@ -246,7 +369,9 @@
   function applySettings() {
     const sky = new THREE.Color(SKY[settings.sky] ?? SKY.day);
     scene.background = sky;
-    scene.fog = settings.fog ? new THREE.Fog(sky, 25, 70) : null;
+    // Fog ends inside the streamed ring (VIEW_RADIUS * CHUNK = 64 blocks), so
+    // the far edge of the loaded chunks never shows.
+    scene.fog = settings.fog ? new THREE.Fog(sky, 30, 60) : null;
     camera.fov = settings.fov;
     camera.updateProjectionMatrix();
   }
@@ -278,30 +403,110 @@
 
   const materials = PALETTE.map((b) => (b ? blockMaterial(b) : null));
   const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const opaque = (id) => id !== 0 && !PALETTE[id].opacity;
 
   const meshGroup = new THREE.Group();
   scene.add(meshGroup);
-  let typeMeshes = [];
 
-  function rebuildAll() {
-    for (const m of typeMeshes) { m.geometry.dispose(); meshGroup.remove(m); }
-    typeMeshes = [];
-    const cellsByType = {};
-    for (let y = 0; y < SY; y++) for (let z = 0; z < SZ; z++) for (let x = 0; x < SX; x++) {
-      const id = world[idx(x, y, z)];
-      if (id) (cellsByType[id] ??= []).push([x, y, z]);
+  function disposeChunkMeshes(ch) {
+    for (const mesh of ch.meshes) {
+      meshGroup.remove(mesh);
+      if (mesh.dispose) mesh.dispose();
     }
-    for (const [idStr, cells] of Object.entries(cellsByType)) {
-      const id = +idStr;
+    ch.meshes = [];
+  }
+
+  function buildChunkMesh(ch) {
+    disposeChunkMeshes(ch);
+    ch.dirty = false;
+    const { data, cx, cz } = ch;
+    const baseX = cx * CHUNK, baseZ = cz * CHUNK;
+    const at = (x, y, z) => (y * CHUNK + z) * CHUNK + x;
+    const blockAt = (x, y, z) => {
+      if (y < 0 || y >= SY) return 0;
+      if (x >= 0 && x < CHUNK && z >= 0 && z < CHUNK) return data[at(x, y, z)];
+      return getBlock(baseX + x, y, baseZ + z);
+    };
+    const covered = (id, x, y, z) => {
+      const n = blockAt(x, y, z);
+      return n !== 0 && (n === id || opaque(n));
+    };
+    // Only blocks with at least one visible face get an instance.
+    const cellsByType = new Map();
+    for (let y = 0; y < SY; y++) {
+      for (let z = 0; z < CHUNK; z++) {
+        for (let x = 0; x < CHUNK; x++) {
+          const id = data[at(x, y, z)];
+          if (!id) continue;
+          if (covered(id, x - 1, y, z) && covered(id, x + 1, y, z) &&
+              covered(id, x, y - 1, z) && covered(id, x, y + 1, z) &&
+              covered(id, x, y, z - 1) && covered(id, x, y, z + 1)) continue;
+          let cells = cellsByType.get(id);
+          if (!cells) cellsByType.set(id, cells = []);
+          cells.push([baseX + x, y, baseZ + z]);
+        }
+      }
+    }
+    const matrix = new THREE.Matrix4();
+    for (const [id, cells] of cellsByType) {
       const mesh = new THREE.InstancedMesh(boxGeo, materials[id], cells.length);
-      const m = new THREE.Matrix4();
-      cells.forEach(([x, y, z], i) => {
-        mesh.setMatrixAt(i, m.makeTranslation(x + 0.5, y + 0.5, z + 0.5));
-      });
+      cells.forEach(([x, y, z], i) => mesh.setMatrixAt(i, matrix.makeTranslation(x + 0.5, y + 0.5, z + 0.5)));
+      mesh.instanceMatrix.needsUpdate = true;
       mesh.userData.map = cells;
+      mesh.computeBoundingSphere();
       meshGroup.add(mesh);
-      typeMeshes.push(mesh);
+      ch.meshes.push(mesh);
     }
+  }
+
+  // ---------- Chunk streaming ----------
+  let lastChunkX = NaN, lastChunkZ = NaN;
+  const buildQueue = [];
+
+  function streamChunks(force = false) {
+    const ccx = chunkOf(pos.x), ccz = chunkOf(pos.z);
+    if (!force && ccx === lastChunkX && ccz === lastChunkZ) return;
+    lastChunkX = ccx; lastChunkZ = ccz;
+    buildQueue.length = 0;
+    for (let dz = -VIEW_RADIUS; dz <= VIEW_RADIUS; dz++) {
+      for (let dx = -VIEW_RADIUS; dx <= VIEW_RADIUS; dx++) {
+        const cx = ccx + dx, cz = ccz + dz;
+        if (cx < 0 || cz < 0 || cx >= CX || cz >= CZ) continue;
+        const ch = ensureChunk(cx, cz);
+        if (ch.dirty) buildQueue.push(ch);
+      }
+    }
+    // Nearest chunks first so the ground under the player appears immediately.
+    buildQueue.sort((a, b) =>
+      (a.cx - ccx) ** 2 + (a.cz - ccz) ** 2 - ((b.cx - ccx) ** 2 + (b.cz - ccz) ** 2));
+    for (const [key, ch] of chunks) {
+      if (Math.abs(ch.cx - ccx) > VIEW_RADIUS + 1 || Math.abs(ch.cz - ccz) > VIEW_RADIUS + 1) {
+        disposeChunkMeshes(ch);
+        chunks.delete(key);
+      }
+    }
+  }
+
+  function buildNextChunks(count) {
+    for (let i = 0; i < count && buildQueue.length; i++) {
+      const ch = buildQueue.shift();
+      if (chunks.get(chunkKey(ch.cx, ch.cz)) === ch && ch.dirty) buildChunkMesh(ch);
+    }
+  }
+
+  function flushDirty() {
+    for (const ch of chunks.values()) {
+      if (!ch.dirty) continue;
+      const near = Math.abs(ch.cx - lastChunkX) <= VIEW_RADIUS && Math.abs(ch.cz - lastChunkZ) <= VIEW_RADIUS;
+      if (ch.meshes.length || near) buildChunkMesh(ch);
+    }
+  }
+
+  function resetChunks() {
+    for (const ch of chunks.values()) disposeChunkMeshes(ch);
+    chunks.clear();
+    buildQueue.length = 0;
+    lastChunkX = lastChunkZ = NaN;
   }
 
   // Block highlight
@@ -337,8 +542,8 @@
   document.getElementById("settings-btn").addEventListener("click", () => togglePanel(document.getElementById("settings")));
 
   // ---------- Player / controls ----------
-  let yaw = Math.PI * 0.25, pitch = -0.25;
-  const pos = new THREE.Vector3(SX / 2 + 0.5, 9, SZ / 2 + 0.5);
+  let yaw = 0, pitch = -0.2;
+  const pos = new THREE.Vector3(12.5, 30, 22.5);
   let started = false, locked = false, fallbackLook = false;
 
   const raycaster = new THREE.Raycaster();
@@ -527,14 +732,11 @@ console.log("Built a gold platform!");
     const api = {
       size: [SX, SY, SZ],
       blocks: PALETTE.filter(Boolean).map((b) => b.name),
-      getBlock: (x, y, z) => { const id = get(x, y, z); return id ? PALETTE[id].name : null; },
+      getBlock: (x, y, z) => { const id = getBlock(x, y, z); return id ? PALETTE[id].name : null; },
       setBlock: (x, y, z, name) => {
         const id = byName(name);
         if (id < 1) { log(`Unknown block "${name}"`); return false; }
-        set(x, y, z, id);
-        rebuildAll();
-        save();
-        return true;
+        return setBlock(x, y, z, id);
       },
     };
     try {
@@ -543,6 +745,7 @@ console.log("Built a gold platform!");
     } catch (err) {
       lines.push("ERROR: " + err.message);
     }
+    flushDirty();
     codeOut.textContent = lines.join("\n") || "(no output)";
   });
 
@@ -561,10 +764,9 @@ console.log("Built a gold platform!");
     const t = target();
     if (!t) return;
     const [x, y, z] = t.cell;
-    if (get(x, y, z)) coins += 1;   // earn a coin per block broken
-    set(x, y, z, 0);
-    rebuildAll();
-    save();
+    if (getBlock(x, y, z)) coins += 1;   // earn a coin per block broken
+    setBlock(x, y, z, 0);
+    flushDirty();
     saveEconomy();
     renderCoins();
   }
@@ -577,52 +779,55 @@ console.log("Built a gold platform!");
     const x = t.cell[0] + Math.round(t.normal.x);
     const y = t.cell[1] + Math.round(t.normal.y);
     const z = t.cell[2] + Math.round(t.normal.z);
-    if (get(x, y, z)) return;
-    set(x, y, z, id);
-    rebuildAll();
-    save();
+    if (getBlock(x, y, z)) return;
+    setBlock(x, y, z, id);
+    flushDirty();
   }
 
   // ---------- Export / import ----------
   const io = document.getElementById("io");
-  document.getElementById("export-btn").addEventListener("click", () => {
-    io.value = JSON.stringify({
+  const schematicStatus = document.getElementById("schematic-status");
+
+  function worldPayload() {
+    return {
+      version: 2,
       size: [SX, SY, SZ],
-      palette: PALETTE.map((b) => b ? b.name : null),
-      world: Array.from(world),
-    });
+      seed,
+      palette: PALETTE.map((block) => block ? block.name : null),
+      edits,
+    };
+  }
+
+  function applyWorld(data) {
+    if (data?.version === 2 && data.size?.join() === `${SX},${SY},${SZ}` && data.edits && typeof data.edits === "object") {
+      seed = Number(data.seed) || seed;
+      edits = data.edits;
+    } else if (Array.isArray(data?.size) && Array.isArray(data?.world)) {
+      edits = {};
+      if (!importLegacyWorld(data)) throw new Error(`Expected a valid ${SX}×${SY}×${SZ} world or an older dense schematic.`);
+    } else {
+      throw new Error("That isn't a BloxdBuilder world.");
+    }
+    resetChunks();
+    streamChunks(true);
+    saveWorld();
+  }
+
+  document.getElementById("export-btn").addEventListener("click", () => {
+    io.value = JSON.stringify(worldPayload());
     io.select();
     try { document.execCommand("copy"); } catch {}
   });
   document.getElementById("import-btn").addEventListener("click", () => {
     try {
-      const data = JSON.parse(io.value);
-      if (data.size?.join() === `${SX},${SY},${SZ}` && Array.isArray(data.world) && data.world.length === SX * SY * SZ) {
-        world = Uint8Array.from(data.world);
-        rebuildAll();
-        save();
-        document.getElementById("settings").classList.add("hidden");
-        refreshOverlay();
-      } else {
-        alert(`Expected a ${SX}×${SY}×${SZ} world.`);
-      }
-    } catch {
-      alert("That isn't valid JSON.");
+      applyWorld(JSON.parse(io.value));
+      document.getElementById("settings").classList.add("hidden");
+      refreshOverlay();
+    } catch (error) {
+      alert(error.message || "That isn't valid world JSON.");
     }
   });
 
-  function exportSchematic() {
-    return {
-      size: [SX, SY, SZ],
-      palette: PALETTE.map((block) => block ? block.name : null),
-      world: Array.from(world),
-    };
-  }
-  function isValidSchematic(data) {
-    return data && Array.isArray(data.size) && data.size.join() === `${SX},${SY},${SZ}` &&
-      Array.isArray(data.world) && data.world.length === SX * SY * SZ &&
-      data.world.every((id) => Number.isInteger(id) && id >= 0 && id < PALETTE.length);
-  }
   function downloadSchematic(data) {
     const blob = new Blob([JSON.stringify(data)], { type: "application/octet-stream" });
     const url = URL.createObjectURL(blob);
@@ -633,34 +838,29 @@ console.log("Built a gold platform!");
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
   document.getElementById("export-schematic-btn").addEventListener("click", () => {
-    downloadSchematic(exportSchematic());
-    document.getElementById("schematic-status").textContent = "Downloaded world.bloxdschem.";
+    downloadSchematic(worldPayload());
+    schematicStatus.textContent = "Downloaded world.bloxdschem.";
   });
   document.getElementById("schematic-file").addEventListener("change", async (event) => {
     const file = event.target.files[0];
     if (!file) return;
-    const status = document.getElementById("schematic-status");
     try {
-      const data = JSON.parse(await file.text());
-      if (!isValidSchematic(data)) {
-        throw new Error(`Expected a valid ${SX}×${SY}×${SZ} Bloxd schematic.`);
-      }
-      world = Uint8Array.from(data.world);
-      rebuildAll();
-      save();
-      status.textContent = `Imported ${file.name}.`;
+      applyWorld(JSON.parse(await file.text()));
+      schematicStatus.textContent = `Imported ${file.name}.`;
     } catch (error) {
-      status.textContent = error.message || "Could not import this schematic.";
+      schematicStatus.textContent = error.message || "Could not import this schematic.";
     } finally {
       event.target.value = "";
     }
   });
 
   // ---------- Loop ----------
-  load();
+  loadWorld();
+  pos.set(12.5, heightAt(12, 22) + 6, 22.5);
+  look(0, 0);
   renderCoins();
   renderHotbar();
-  rebuildAll();
+  streamChunks(true);
 
   const clock = new THREE.Clock();
   function frame() {
@@ -682,6 +882,9 @@ console.log("Built a gold platform!");
       pos.z = Math.max(0.5, Math.min(SZ - 0.5, pos.z));
     }
     camera.position.copy(pos);
+
+    streamChunks();
+    buildNextChunks(2);
 
     const t = (!panelOpen()) ? target() : null;
     if (t) { highlight.visible = true; highlight.position.set(t.cell[0] + 0.5, t.cell[1] + 0.5, t.cell[2] + 0.5); }

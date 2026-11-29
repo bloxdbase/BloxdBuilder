@@ -64,7 +64,7 @@
             <div class="card-icon">▦</div>
             <span class="tool-arrow">↗</span>
             <h3>World Builder</h3>
-            <p>Build and explore a 24 × 16 × 24 block world. Export a schematic when it’s ready.</p>
+            <p>Build and explore a huge, streamed block world. Export a schematic when it’s ready.</p>
             <span class="tool-meta">3D CREATION</span>
           </a>
           <a class="card tool-card tool-code" href="script-editor.html">
@@ -228,7 +228,8 @@
     }
     updateSettings(readSettings());
 
-    document.getElementById("saved-world-status").textContent = localStorage.getItem("bloxd.world3d") ? "Ready" : "New";
+    document.getElementById("saved-world-status").textContent =
+      (localStorage.getItem("bloxd.world4d") || localStorage.getItem("bloxd.world3d")) ? "Ready" : "New";
     document.getElementById("saved-script-status").textContent = localStorage.getItem("bloxd.script") ? "Saved" : "New";
 
     fetch("settings.lua")
